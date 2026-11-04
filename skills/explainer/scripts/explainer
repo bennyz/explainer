@@ -40,7 +40,6 @@ def rel(p: str) -> str:
     if p == cwd or p.startswith(cwd + os.sep):
         r = os.path.relpath(p, cwd)
         return r if r != "." else "./"
-    home = os.path.expanduser("~")
     return p
 
 
@@ -75,22 +74,29 @@ def find_folder(path: str | None) -> str:
         except GitError:
             pass
         die(f"no explainer.md found at {path}")
+    folder = newest_draft()
+    if not folder:
+        die("no draft found. Run `explainer init` inside a git repo first")
+    return folder
+
+
+def newest_draft() -> str | None:
+    """./explainer.md, else the most recently edited draft under .explainer/."""
     if os.path.isfile("explainer.md"):
         return os.path.abspath(".")
     try:
         repo = Repo(".")
-    except GitError as e:
-        die(f"{e}. Run inside a git repo, or pass the folder that holds explainer.md")
+    except GitError:
+        return None
     base = os.path.join(repo.root, OUT_DIR)
+    if not os.path.isdir(base):
+        return None
     cands = []
-    if os.path.isdir(base):
-        for name in os.listdir(base):
-            f = os.path.join(base, name, "explainer.md")
-            if os.path.isfile(f):
-                cands.append((os.path.getmtime(f), os.path.join(base, name)))
-    if not cands:
-        die("no draft yet. Run `explainer init` first")
-    return max(cands)[1]
+    for name in os.listdir(base):
+        f = os.path.join(base, name, "explainer.md")
+        if os.path.isfile(f):
+            cands.append((os.path.getmtime(f), os.path.join(base, name)))
+    return max(cands)[1] if cands else None
 
 
 def load_range(folder: str) -> tuple[Repo | None, Range | None, dict]:
@@ -112,8 +118,7 @@ def load_range(folder: str) -> tuple[Repo | None, Range | None, dict]:
     return repo, rng, meta
 
 
-def exclude_prefix(repo: Repo) -> tuple[str, ...]:
-    return (OUT_DIR + "/",)
+EXCLUDE = (OUT_DIR + "/",)  # never list our own output as a change
 
 
 # --------------------------------------------------------------------------
@@ -135,7 +140,7 @@ def pick_key_files(changes: list[gitdiff.FileChange], n: int = 6) -> list[gitdif
     return [c for _, c in scored[:n]]
 
 
-def draft_text(changes, key, rng: Range, repo: Repo) -> str:
+def draft_text(changes, key) -> str:
     real = [c for c in changes if not c.generated]
     ui = [c for c in real if c.category == "ui"]
     schema = [c for c in real if c.category == "schema"]
@@ -221,7 +226,7 @@ def draft_text(changes, key, rng: Range, repo: Repo) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
-def print_summary(repo: Repo, rng: Range, changes, key, commits, folder: str | None) -> None:
+def print_summary(repo: Repo, rng: Range, changes, key, commits) -> None:
     ta = sum(c.added for c in changes)
     td = sum(c.deleted for c in changes)
     print(f"Range:   {rng.base_label} {repo.short(rng.base)}  →  {rng.head_label}"
@@ -253,7 +258,7 @@ def cmd_init(a) -> None:
         rng = gitdiff.resolve_range(repo, a.base, a.head, a.commit, untracked=not a.no_untracked)
     except GitError as e:
         die(str(e))
-    changes = gitdiff.list_changes(repo, rng, exclude_prefix(repo))
+    changes = gitdiff.list_changes(repo, rng, EXCLUDE)
     if not changes:
         die(f"no changes between {rng.base_label} and {rng.head_label}. Use --base / --commit to pick a range", 1)
     commits = gitdiff.commits_in_range(repo, rng)
@@ -290,11 +295,12 @@ def cmd_init(a) -> None:
     else:
         with open(os.path.join(folder, "range.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
+        draft = draft_text(changes, key)
         with open(md, "w", encoding="utf-8") as f:
-            f.write(draft_text(changes, key, rng, repo))
-        todo = sum(1 for line in open(md, encoding="utf-8") if "TODO" in line)
+            f.write(draft)
+        todo = sum("TODO" in line for line in draft.splitlines())
         print(f"Created draft: {rel(md)}  ({todo} TODO lines to fill)\n")
-    print_summary(repo, rng, changes, key, commits, folder)
+    print_summary(repo, rng, changes, key, commits)
     real = [c for c in changes if not c.generated]
     hints = []
     if any(c.category == "ui" for c in real):
@@ -320,10 +326,12 @@ def cmd_init(a) -> None:
 
 
 def cmd_show(a) -> None:
-    if a.dir or not (a.base or a.commit or a.head):
-        folder = find_folder(a.dir) if (a.dir or _has_draft()) else None
-    else:
+    if a.dir:
+        folder = find_folder(a.dir)
+    elif a.base or a.commit or a.head:
         folder = None
+    else:
+        folder = newest_draft()
     if folder:
         repo, rng, _ = load_range(folder)
         if not repo or not rng:
@@ -334,13 +342,13 @@ def cmd_show(a) -> None:
             rng = gitdiff.resolve_range(repo, a.base, a.head, a.commit)
         except GitError as e:
             die(str(e))
-    changes = gitdiff.list_changes(repo, rng, exclude_prefix(repo))
+    changes = gitdiff.list_changes(repo, rng, EXCLUDE)
     by = {c.path: c for c in changes}
     by.update({c.old_path: c for c in changes if c.old_path})
     if a.files:
         targets = []
         for f in a.files:
-            c = by.get(f.lstrip("./") if f.startswith("./") else f)
+            c = by.get(f.removeprefix("./"))
             if not c:
                 hits = [x for x in changes if x.path.endswith(f)]
                 if len(hits) == 1:
@@ -396,20 +404,12 @@ def cmd_show(a) -> None:
     print("  hunks: 1, 3                  (show only those hunks)     lines: 40-80   (only that new-line range)")
 
 
-def _has_draft() -> bool:
-    try:
-        find_folder(None)
-        return True
-    except SystemExit:
-        return False
-
-
 # --------------------------------------------------------------------------
 # build
 # --------------------------------------------------------------------------
 
 
-def build(folder: str, quiet: bool = False) -> tuple[bool, list, str]:
+def build(folder: str) -> tuple[bool, list, str]:
     md_path = os.path.join(folder, "explainer.md")
     with open(md_path, encoding="utf-8") as f:
         text = f.read()
@@ -419,7 +419,7 @@ def build(folder: str, quiet: bool = False) -> tuple[bool, list, str]:
     commits = []
     if repo and rng:
         try:
-            changes = gitdiff.list_changes(repo, rng, exclude_prefix(repo))
+            changes = gitdiff.list_changes(repo, rng, EXCLUDE)
             commits = gitdiff.commits_in_range(repo, rng)
         except GitError as e:
             die(f"git failed: {e}")

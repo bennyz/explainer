@@ -302,7 +302,6 @@ details:not([open]) > summary .ex-ic-dir { background: color-mix(in srgb, curren
 .ex-fields .f-name { font-family: var(--mono); white-space: nowrap; width: 1%; }
 .ex-fields .f-type { font-family: var(--mono); color: var(--muted); font-size: 12.5px; }
 .ex-fields .f-type .ex-was, .ex-fields .f-type .ex-tag { white-space: nowrap; }
-.ex-fields tr.ex-ghost td { opacity: .8; }
 .ex-fields .f-ch, .ex-params .f-ch { text-align: right; width: 1%; }
 .ex-fields tr.ch-added td { background: var(--add-bg); }
 .ex-fields tr.ch-added td:first-child { box-shadow: inset 3px 0 var(--add); }

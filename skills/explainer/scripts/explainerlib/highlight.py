@@ -32,7 +32,7 @@ EXT_LANG = {
 }
 NAME_LANG = {"dockerfile": "sh", "makefile": "sh", "justfile": "sh", "containerfile": "sh", "gemfile": "ruby", "rakefile": "ruby"}
 
-_KW = {
+_KW_WORDS = {
     "js": "abstract as async await break case catch class const constructor continue debugger declare default delete do else enum export extends finally for from function get if implements import in infer instanceof interface keyof let module namespace new of package private protected public readonly return satisfies set static super switch this throw try type typeof var void while with yield",
     "py": "and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield self cls",
     "go": "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var",
@@ -45,6 +45,7 @@ _KW = {
     "sql": "select from where insert into values update set delete create table alter add drop column index unique primary key foreign references not null default constraint on join left right inner outer full cross group by order having limit offset as and or in is exists between like case when then else end begin commit rollback transaction returning view trigger function returns language if cascade restrict serial bigserial text varchar integer bigint boolean timestamp timestamptz uuid jsonb json date numeric with distinct union all using grant revoke schema type enum check",
     "lua": "and break do else elseif end false for function goto if in local nil not or repeat return then true until while let where module import data instance",
 }
+_KW = {lang: set(words.split()) for lang, words in _KW_WORDS.items()}
 _LIT = {"true", "false", "null", "undefined", "None", "True", "False", "nil", "NaN", "Infinity", "iota"}
 
 _LINE_COMMENT = {
@@ -128,11 +129,6 @@ def tokens(line: str, lang: str) -> list[tuple[str | None, str]]:
         return [("com", line)]
     pat = _pattern(lang)
     kws = _KW.get(lang, set())
-    if isinstance(kws, str):
-        kws = set(kws.split())
-        if lang == "sql":
-            kws = {k.lower() for k in kws}
-        _KW[lang] = kws  # type: ignore[assignment]
     out: list[tuple[str | None, str]] = []
     pos = 0
     for m in pat.finditer(line):

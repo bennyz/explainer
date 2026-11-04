@@ -93,7 +93,7 @@ class Ctx:
     def change_for(self, path: str | None) -> FileChange | None:
         if not path:
             return None
-        p = path.strip().lstrip("./") if path.startswith("./") else path.strip()
+        p = path.strip().removeprefix("./")
         return self.by_path.get(p) or self.by_old.get(p)
 
     def suggest_paths(self, path: str) -> str:
@@ -188,7 +188,6 @@ def resolve_notes(ctx: Ctx, notes: list[dict], lines: list[Line], fname: str):
     general: list[str] = []
     pin = 0
     after_nums = [ln.new for ln in lines if ln.new is not None]
-    before_nums = [ln.old for ln in lines if ln.old is not None and ln.kind == "-"]
     for n in notes:
         text = n.get("text", "")
         nl = n.get("_line", 0)
@@ -260,12 +259,13 @@ def _ln_cell(side: str, no: int | None, kind: str, pins: list[tuple[int, str]] |
     return f'<td class="ln {kind}" data-side="{side}" data-line="{no}" data-file="{esc(fname)}">{pin_html}{no}</td>'
 
 
-def render_hunk_tables(ctx: Ctx, hunks: list[Hunk], lang: str, fname: str, anchored, show_gaps: bool = True) -> tuple[str, str]:
+def render_hunk_tables(ctx: Ctx, hunks: list[Hunk], lang: str, fname: str, anchored) -> tuple[str, str]:
     """Return (split_table_html, unified_table_html)."""
     marks: dict[int, list[tuple[int, int]] | None] = {}
     split_rows: list[str] = []
     uni_rows: list[str] = []
-    used: set[tuple[str, int]] = set()
+    run_d: list[Line] = []  # current run of removed lines
+    run_a: list[Line] = []  # current run of added lines
 
     def pins(side: str, no: int | None):
         if no is None:
@@ -273,30 +273,20 @@ def render_hunk_tables(ctx: Ctx, hunks: list[Hunk], lang: str, fname: str, ancho
         return anchored.get((side, no))
 
     def note_rows(keys: list[tuple[str, int | None]], colspan: int) -> str:
-        out = ""
-        for k in keys:
-            if k[1] is None:
-                continue
-            items = anchored.get(k)  # type: ignore[arg-type]
-            if items and (k, colspan) not in used:  # type: ignore[comparison-overlap]
-                used.add((k, colspan))  # type: ignore[arg-type]
-                out += _note_row(items, ctx, colspan)
-        return out
+        return "".join(_note_row(anchored[k], ctx, colspan) for k in keys if k in anchored)
 
     prev: Hunk | None = None
     for h in hunks:
         hidden = (h.new_start - prev.new_end - 1) if prev else (h.new_start - 1)
-        if show_gaps and (hidden > 0 or h.section):
+        if hidden > 0 or h.section:
             label = f"⋯ {hidden} unchanged line{'s' if hidden != 1 else ''}" if hidden > 0 else "⋯"
             sec = f' <span class="sec">{esc(h.section)}</span>' if h.section else ""
             split_rows.append(f'<tr class="r-gap"><td colspan="4">{label}{sec}</td></tr>')
             uni_rows.append(f'<tr class="r-gap"><td colspan="3">{label}{sec}</td></tr>')
         prev = h
-        # pair runs of -/+ for split view and intraline marks
-        run_d: list[Line] = []
-        run_a: list[Line] = []
 
         def flush():
+            """Pair a run of -/+ lines side by side and mark the changed words."""
             for k in range(max(len(run_d), len(run_a))):
                 d = run_d[k] if k < len(run_d) else None
                 a = run_a[k] if k < len(run_a) else None
@@ -694,7 +684,7 @@ def _infer_model_changes(before: list[dict], after: list[dict]) -> list[dict]:
                     f["change"] = "modified"
             for name, of in ofields.items():
                 if name not in names and not any(f.get("was") == name for f in ent["fields"]):
-                    ent["fields"].append(dict(of, change="removed", _ghost=True))
+                    ent["fields"].append(dict(of, change="removed"))
             if not ent.get("change") and any(f.get("change") for f in ent["fields"]):
                 ent["change"] = "modified"
         out.append(ent)
@@ -780,7 +770,7 @@ def json_html(v, depth: int = 0) -> str:
     return f'<span class="j-num">{esc(v)}</span>'
 
 
-def _example(ctx: Ctx, text: str | None) -> str:
+def _example(text: str | None) -> str:
     if not text:
         return ""
     try:
@@ -827,12 +817,12 @@ def r_api(ctx: Ctx, b: dict, top: bool) -> str:
             r = ep["request"]
             ct = f' <code>{esc(r["contentType"])}</code>' if r.get("contentType") else ""
             d = f' <span class="ex-muted">{markdown.inline(r["description"], ctx.md)}</span>' if r.get("description") else ""
-            req = f'<details class="ex-io" open><summary>Request{ct}{d}</summary>{_example(ctx, r.get("example"))}</details>'
+            req = f'<details class="ex-io" open><summary>Request{ct}{d}</summary>{_example(r.get("example"))}</details>'
         resps = []
         for r in ep.get("responses", []):
             st = r["status"]
             cls = "s-" + (st[0] + "xx" if st[:1].isdigit() else "other")
-            body = _example(ctx, r.get("example"))
+            body = _example(r.get("example"))
             summary = (f'<span class="ex-status {cls}">{esc(st)}</span> {markdown.inline(r.get("description", ""), ctx.md)} '
                        f'{_chip(r.get("change"))}')
             if body:
@@ -977,8 +967,6 @@ def r_wireframe(ctx: Ctx, b: dict, top: bool) -> str:
 
 def r_columns(ctx: Ctx, b: dict, top: bool) -> str:
     if len(b.get("columns", [])) == 2 and all(c["block"]["type"] == "model" for c in b["columns"]):
-        for c in b["columns"]:
-            c["block"].setdefault("_dom", "b-" + ctx.new_id("model"))
         return _model_compare(ctx, b["columns"])
     cols = []
     for c in b.get("columns", []):
@@ -1148,7 +1136,7 @@ def render_page(doc: Doc, repo: Repo | None, rng: Range | None, changes: list[Fi
         chips.append(f'<span class="ex-meta-chip mono" title="{esc(rng.base)} → {esc(rng.head)}">{esc(rng.base_label)} <span class="ex-muted">{esc(base_s)}</span>'
                      f' → {esc(rng.head_label)}{head_s}</span>')
     if changes:
-        chips.append(f'<a class="ex-meta-chip" href="#{ctx.file_targets.get("__files__", "files")}">{len(changes)} files · <span class="a">+{ta}</span> <span class="d">−{td}</span></a>')
+        chips.append(f'<a class="ex-meta-chip" href="#files">{len(changes)} files · <span class="a">+{ta}</span> <span class="d">−{td}</span></a>')
     commit_html = ""
     if commits:
         lis = "".join(f'<li><code>{esc(c["sha"])}</code> {esc(c["subject"])} <span class="ex-muted">{esc(c["author"])} · {esc(c["date"])}</span></li>' for c in commits)

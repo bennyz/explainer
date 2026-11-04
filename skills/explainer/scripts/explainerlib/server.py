@@ -6,6 +6,7 @@ Origin must match), so other websites cannot write into the folder.
 
 from __future__ import annotations
 
+import html
 import http.server
 import json
 import os
@@ -52,7 +53,7 @@ def serve(folder: str, rebuild: Callable[[], str | None], port: int = 0, on_read
                     if os.path.exists(src) and (not os.path.exists(index) or os.path.getmtime(src) > os.path.getmtime(index)):
                         err = rebuild()
                 if err:
-                    page = f"<!doctype html><meta charset=utf-8><title>Build failed</title><pre style='font:14px/1.5 monospace;padding:24px;white-space:pre-wrap'>{_esc(err)}</pre>"
+                    page = f"<!doctype html><meta charset=utf-8><title>Build failed</title><pre style='font:14px/1.5 monospace;padding:24px;white-space:pre-wrap'>{html.escape(err)}</pre>"
                     return self._send(500, page.encode(), "text/html; charset=utf-8")
                 with open(index, "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
@@ -105,6 +106,3 @@ def serve(folder: str, rebuild: Callable[[], str | None], port: int = 0, on_read
     finally:
         httpd.server_close()
 
-
-def _esc(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

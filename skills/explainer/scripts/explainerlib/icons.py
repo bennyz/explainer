@@ -102,7 +102,7 @@ def expand(html_src: str, unknown: list[str] | None = None) -> str:
         if s is None:
             if unknown is not None:
                 unknown.append(name)
-            s = _P["dots"].join(['<svg viewBox="0 0 24 24" aria-hidden="true">', "</svg>"])
+            s = svg("dots")
         attrs = (pre + post).strip()
         cls = re.search(r'class=["\']([^"\']*)["\']', attrs)
         if cls:

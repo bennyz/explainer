@@ -33,7 +33,7 @@ LANGS = {
     "js", "ts", "tsx", "jsx", "py", "python", "go", "rust", "rs", "sh", "bash", "zsh", "sql", "yaml",
     "yml", "toml", "html", "css", "scss", "c", "cpp", "java", "kotlin", "ruby", "rb", "php", "text",
     "txt", "md", "markdown", "console", "shell", "xml", "ini", "dockerfile", "make", "lua", "swift",
-    "javascript", "typescript", "diff2", "patch", "jsonc", "json5", "nix", "hcl", "graphql",
+    "javascript", "typescript", "patch", "jsonc", "json5", "nix", "hcl", "graphql",
 }
 SURFACES = {"browser", "desktop", "mobile", "popover", "panel", "dialog"}
 CHANGES = {"added", "removed", "modified", "renamed", "unchanged"}
@@ -231,7 +231,7 @@ def _header_and_body(lines: list[str], keys: set[str]) -> tuple[list[tuple[int, 
     return out, i
 
 
-def _common_diffish(doc: Doc, blk: dict, items, base_line: int, kind: str) -> None:
+def _common_diffish(doc: Doc, blk: dict, items, base_line: int) -> None:
     notes = []
     for off, key, qual, val in items:
         ln = base_line + off + 1
@@ -297,7 +297,7 @@ def parse_diff(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
         elif "/" in b or "." in b:
             blk["file"] = b
     items, i = _header_and_body(body, DIFF_KEYS)
-    _common_diffish(doc, blk, items, base_line, "diff")
+    _common_diffish(doc, blk, items, base_line)
     for k, v in attrs.items():
         if k in ("file", "path"):
             blk.setdefault("file", v)
@@ -331,7 +331,7 @@ def parse_code(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
         if "/" in b or "." in b:
             blk["file"] = b
     items, i = _header_and_body(body, CODE_KEYS)
-    _common_diffish(doc, blk, items, base_line, "code")
+    _common_diffish(doc, blk, items, base_line)
     for k, v in attrs.items():
         if k in ("file", "path"):
             blk.setdefault("file", v)
@@ -393,7 +393,7 @@ def parse_model(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
             text, flags = split_flags(text)
             text = text.rstrip(" {:")
             cur = {"name": text.strip("`\"'"), "fields": [], "note": note, "_line": ln_no}
-            _apply_flags(doc, cur, flags, ln_no)
+            _apply_flags(cur, flags)
             entities.append(cur)
             continue
         m = re.match(r"^(?:relation|ref|rel|link)\s*:?\s+(.+)$", s, re.I)
@@ -405,7 +405,7 @@ def parse_model(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
                 doc.error(ln_no, f"relation: expected `relation a.field -> b.field` (got {s!r})")
                 continue
             rel = {"from": rm.group(1), "to": rm.group(3), "kind": rm.group(4).strip(), "label": note, "_line": ln_no}
-            _apply_flags(doc, rel, flags, ln_no)
+            _apply_flags(rel, flags)
             relations.append(rel)
             continue
         if s in ("}", "{"):
@@ -427,7 +427,7 @@ def parse_model(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
         name = parts[0].rstrip(":").strip("`\"'")
         ftype = parts[1].strip() if len(parts) > 1 else ""
         fld = {"name": name, "type": ftype, "note": note, "ref": ref, "_line": ln_no}
-        _apply_flags(doc, fld, flags, ln_no)
+        _apply_flags(fld, flags)
         if ref:
             fld.setdefault("fk", True)
             relations.append({"from": f"{cur['name']}.{name}", "to": ref, "kind": "", "label": "", "change": fld.get("change") if fld.get("change") == "added" else None, "_line": ln_no, "_implicit": True})
@@ -437,7 +437,7 @@ def parse_model(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
     return {"type": "model", "title": title, "entities": entities, "relations": relations}
 
 
-def _apply_flags(doc: Doc, target: dict, flags: list[str], ln: int) -> None:
+def _apply_flags(target: dict, flags: list[str]) -> None:
     for f in flags:
         fl = f.strip()
         low = fl.lower()
@@ -506,7 +506,7 @@ def parse_api(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
             cur = {"method": m.group(1).upper(), "path": m.group(2), "params": [], "responses": [], "md": [], "_line": ln_no}
             if text.strip():
                 cur["md"].append(text.strip(" -—:"))
-            _apply_flags(doc, cur, flags, ln_no)
+            _apply_flags(cur, flags)
             eps.append(cur)
             continue
         if cur is None:
@@ -536,7 +536,7 @@ def parse_api(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
             if "required" in [t.lower() for t in toks[1:]]:
                 p["type"] = " ".join(t for t in toks[1:] if t.lower() != "required")
                 p["required"] = True
-            _apply_flags(doc, p, flags, ln_no)
+            _apply_flags(p, flags)
             cur["params"].append(p)
         elif kv and kv[0] == "auth":
             cur["auth"] = kv[2]
@@ -549,7 +549,7 @@ def parse_api(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
             st, flags = split_flags(kv[1] or "200")
             desc, f2 = split_flags(kv[2])
             resp = {"status": st.strip() or "200", "description": desc if not desc.startswith(("{", "[")) else "", "_line": ln_no}
-            _apply_flags(doc, resp, flags + f2, ln_no)
+            _apply_flags(resp, flags + f2)
             cur["responses"].append(resp)
             sink = [[desc] if desc.startswith(("{", "[")) else [], resp]
         elif kv and kv[0] in ("note", "summary"):
@@ -691,8 +691,9 @@ def parse_diagram(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
         if m:
             direction = "LR" if m.group(1).upper() in ("LR", "RL") else "TB"
             continue
-        if low.startswith("title:") or low.startswith("title "):
-            title = s.split(None, 1)[1].lstrip(":").strip() if " " in s else ""
+        m = re.match(r"^title\s*:\s*(.*)$", s, re.I)
+        if m:
+            title = m.group(1).strip()
             continue
         m = re.match(r"^(?:subgraph|lane|group|layer)\s+(.*)$", s, re.I)
         if m:
@@ -753,7 +754,7 @@ def parse_diagram(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
                 "from": prev, "to": nid, "label": lab,
                 "dashed": "." in op or "." in pre,
                 "thick": "=" in op or "=" in pre,
-                "arrow": op.endswith(">") or op.endswith(".->"),
+                "arrow": op.endswith(">"),
                 "both": op.startswith("<"),
                 "_line": ln_no,
             }
@@ -826,7 +827,7 @@ def parse_json(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
     attrs, bare = info_tokens(info)
     try:
         val = json.loads(text)
-    except json.JSONDecodeError as e:
+    except json.JSONDecodeError:
         return {"type": "markdown", "md": f"```json\n{text}\n```"}
     return {"type": "json", "value": val, "title": attrs.get("title") or (" ".join(bare) if bare else None)}
 
@@ -860,14 +861,14 @@ def parse(text: str) -> Doc:
             j += 1
         i = j + 1
 
-    segments: list[tuple[str, int, object]] = []  # ("md", line, text) | ("block", line, dict)
+    segments: list[tuple[int, str | dict]] = []  # (line, markdown text | block dict)
     md_buf: list[str] = []
     md_start = i + 1
 
     def flush_md() -> None:
         nonlocal md_buf, md_start
         if any(x.strip() for x in md_buf):
-            segments.append(("md", md_start, "\n".join(md_buf)))
+            segments.append((md_start, "\n".join(md_buf)))
         md_buf = []
 
     while i < len(lines):
@@ -898,9 +899,7 @@ def parse(text: str) -> Doc:
                     for k in ("label", "title"):
                         if k in attrs:
                             blk[k] = attrs[k]
-                if word == "mermaid":
-                    blk["_from_mermaid"] = True
-                segments.append(("block", i + 1, blk))
+                segments.append((i + 1, blk))
                 md_start = j + 2
             else:
                 if word and word not in LANGS:
@@ -921,9 +920,9 @@ def parse(text: str) -> Doc:
     # Title + brief
     doc.title = doc.meta.get("title", "")
     doc.brief = doc.meta.get("brief", "") or doc.meta.get("summary", "")
-    if segments and segments[0][0] == "md":
-        _, start, mdtext = segments[0]
-        mlines = str(mdtext).split("\n")
+    if segments and isinstance(segments[0][1], str):
+        start, mdtext = segments[0][0], segments[0][1]
+        mlines = mdtext.split("\n")
         k = 0
         while k < len(mlines) and not mlines[k].strip():
             k += 1
@@ -941,18 +940,17 @@ def parse(text: str) -> Doc:
                     k += 1
                 doc.brief = " ".join(para)
             rest = "\n".join(mlines[k:])
-            segments[0] = ("md", start + k, rest)
+            segments[0] = (start + k, rest)
     if not doc.title:
         doc.error(1, "missing title: the file must start with `# Title of the change`")
 
     # Build block list with layout inference.
     raw_blocks: list[dict] = []
-    for kind, line, payload in segments:
-        if kind == "md":
-            if str(payload).strip():
-                raw_blocks.append({"type": "markdown", "md": payload, "_line": line})
-        else:
-            raw_blocks.append(payload)  # type: ignore[arg-type]
+    for line, payload in segments:
+        if isinstance(payload, dict):
+            raw_blocks.append(payload)
+        elif payload.strip():
+            raw_blocks.append({"type": "markdown", "md": payload, "_line": line})
     doc.blocks = _group(raw_blocks)
     return doc
 

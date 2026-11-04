@@ -130,6 +130,11 @@ def _split_row(line: str) -> list[str]:
     return [c.replace("\\|", "|") for c in cells]
 
 
+def _cell(tag: str, text: str, align: str, ctx: MdContext) -> str:
+    style = f' style="text-align:{align}"' if align else ""
+    return f"<{tag}{style}>{inline(text, ctx)}</{tag}>"
+
+
 def _is_block_start(line: str, nxt: str | None) -> bool:
     return bool(
         FENCE_RE.match(line)
@@ -263,15 +268,10 @@ def render(md: str, ctx: MdContext | None = None, toc_levels: tuple[int, ...] = 
             while i < len(lines) and "|" in lines[i] and lines[i].strip():
                 rows.append(_split_row(lines[i]))
                 i += 1
-
-            def cell(tag: str, txt: str, k: int) -> str:
-                al = aligns[k] if k < len(aligns) and aligns[k] else ""
-                st = f' style="text-align:{al}"' if al else ""
-                return f"<{tag}{st}>{inline(txt, ctx)}</{tag}>"
-
-            th = "".join(cell("th", c, k) for k, c in enumerate(head))
+            aligns += [""] * (len(head) - len(aligns))
+            th = "".join(_cell("th", c, aligns[k], ctx) for k, c in enumerate(head))
             body_rows = "".join(
-                "<tr>" + "".join(cell("td", (r[k] if k < len(r) else ""), k) for k in range(len(head))) + "</tr>"
+                "<tr>" + "".join(_cell("td", r[k] if k < len(r) else "", aligns[k], ctx) for k in range(len(head))) + "</tr>"
                 for r in rows
             )
             out.append(f'<div class="ex-table-wrap"><table><thead><tr>{th}</tr></thead><tbody>{body_rows}</tbody></table></div>')
