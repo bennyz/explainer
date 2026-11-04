@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""explainer — turn a git diff into a self-contained HTML page for reviewers.
+
+  explainer init       start a draft for the current change (writes explainer.md)
+  explainer show       print the diff with hunk + line numbers (for writing notes)
+  explainer build      check explainer.md and write index.html
+  explainer serve      open it on localhost; comments are saved to feedback.json
+  explainer feedback   print saved reviewer comments
+
+Everything runs locally with the Python standard library. Nothing is uploaded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import webbrowser
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+from explainerlib import __version__  # noqa: E402
+from explainerlib import gitdiff, parse, render  # noqa: E402
+from explainerlib.gitdiff import GitError, Range, Repo  # noqa: E402
+
+OUT_DIR = ".explainer"
+SKILL_DIR = os.path.dirname(HERE)
+BLOCKS_DOC = os.path.join(SKILL_DIR, "references", "blocks.md")
+WIREFRAMES_DOC = os.path.join(SKILL_DIR, "references", "wireframes.md")
+WEIGHT = {"schema": 1.6, "api": 1.4, "ui": 1.3, "code": 1.0, "config": 0.6, "test": 0.45, "docs": 0.3}
+
+
+def rel(p: str) -> str:
+    p = os.path.abspath(p)
+    cwd = os.getcwd()
+    if p == cwd or p.startswith(cwd + os.sep):
+        r = os.path.relpath(p, cwd)
+        return r if r != "." else "./"
+    home = os.path.expanduser("~")
+    return p
+
+
+def die(msg: str, code: int = 2) -> None:
+    print(f"explainer: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def slugify(s: str) -> str:
+    s = re.sub(r"[^\w.-]+", "-", s).strip("-.").lower()
+    return s[:60] or "change"
+
+
+# --------------------------------------------------------------------------
+# locating a draft
+# --------------------------------------------------------------------------
+
+
+def find_folder(path: str | None) -> str:
+    if path:
+        p = os.path.abspath(path)
+        if os.path.isfile(p):
+            return os.path.dirname(p)
+        if os.path.isfile(os.path.join(p, "explainer.md")):
+            return p
+        # maybe a slug
+        try:
+            repo = Repo(".")
+            cand = os.path.join(repo.root, OUT_DIR, path)
+            if os.path.isfile(os.path.join(cand, "explainer.md")):
+                return cand
+        except GitError:
+            pass
+        die(f"no explainer.md found at {path}")
+    if os.path.isfile("explainer.md"):
+        return os.path.abspath(".")
+    try:
+        repo = Repo(".")
+    except GitError as e:
+        die(f"{e}. Run inside a git repo, or pass the folder that holds explainer.md")
+    base = os.path.join(repo.root, OUT_DIR)
+    cands = []
+    if os.path.isdir(base):
+        for name in os.listdir(base):
+            f = os.path.join(base, name, "explainer.md")
+            if os.path.isfile(f):
+                cands.append((os.path.getmtime(f), os.path.join(base, name)))
+    if not cands:
+        die("no draft yet. Run `explainer init` first")
+    return max(cands)[1]
+
+
+def load_range(folder: str) -> tuple[Repo | None, Range | None, dict]:
+    meta_path = os.path.join(folder, "range.json")
+    meta: dict = {}
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    repo = None
+    for cand in (meta.get("repo"), folder, "."):
+        if not cand:
+            continue
+        try:
+            repo = Repo(cand)
+            break
+        except GitError:
+            continue
+    rng = Range.from_json(meta) if meta.get("base") else None
+    return repo, rng, meta
+
+
+def exclude_prefix(repo: Repo) -> tuple[str, ...]:
+    return (OUT_DIR + "/",)
+
+
+# --------------------------------------------------------------------------
+# init
+# --------------------------------------------------------------------------
+
+
+def pick_key_files(changes: list[gitdiff.FileChange], n: int = 6) -> list[gitdiff.FileChange]:
+    scored = []
+    for c in changes:
+        if c.generated or c.binary:
+            continue
+        size = c.added + c.deleted
+        if size == 0:
+            continue
+        w = WEIGHT.get(c.category, 1.0) * (0.5 if c.status == "D" else 1.0)
+        scored.append((size ** 0.7 * w, c))
+    scored.sort(key=lambda t: -t[0])
+    return [c for _, c in scored[:n]]
+
+
+def draft_text(changes, key, rng: Range, repo: Repo) -> str:
+    real = [c for c in changes if not c.generated]
+    ui = [c for c in real if c.category == "ui"]
+    schema = [c for c in real if c.category == "schema"]
+    api = [c for c in real if c.category == "api"]
+    out = [
+        "# TODO: short title of the change (under 70 characters)",
+        "",
+        "TODO: one to three sentences for the reviewer: what changed and why.",
+        "",
+        "TODO: a short paragraph or a bullet list: the goal, the main decisions, and anything a reviewer must check.",
+        "",
+        "> [!WARNING]",
+        "> TODO: a real risk (breaking change, migration, security, performance). Delete this box if there is none.",
+        "",
+        "```files",
+    ]
+    for c in key[:4]:
+        out.append(f"{c.path}: TODO one short note (or delete this line)")
+    out += ["```", ""]
+    if ui:
+        out += [
+            "## What the user sees",
+            "",
+            f"<!-- UI files changed: {', '.join(c.path for c in ui[:4])}. Show the screen before and after. "
+            f"Copy a template from {WIREFRAMES_DOC} and keep the real labels from the code. -->",
+            "",
+            "```wireframe browser before",
+            "<div style=\"display:flex;flex-direction:column;gap:12px;padding:16px;height:100%\">TODO: copy a template from references/wireframes.md</div>",
+            "```",
+            "",
+            "```wireframe browser after",
+            "note 1: TODO what is new or different (put data-pin=\"1\" on that element)",
+            "<div style=\"display:flex;flex-direction:column;gap:12px;padding:16px;height:100%\">TODO: same screen, with the change</div>",
+            "```",
+            "",
+        ]
+    if schema:
+        out += [
+            "## Data model",
+            "",
+            f"<!-- Schema files changed: {', '.join(c.path for c in schema[:4])}. List only the tables/types that changed. -->",
+            "",
+            "```model",
+            "entity TODO_table_name [added]",
+            "  id uuid [pk]",
+            "  TODO_field text [added]",
+            "```",
+            "",
+        ]
+    if api:
+        out += [
+            f"<!-- API files changed: {', '.join(c.path for c in api[:4])}. If a route, command or contract changed, add an ```api block "
+            f"(see {BLOCKS_DOC}). Delete this comment otherwise. -->",
+            "",
+        ]
+    out += [
+        "<!-- If the architecture or data flow changed, add a ```mermaid flowchart (mark changes with :::added / :::removed). -->",
+        "",
+        "## Key changes",
+        "",
+    ]
+    for c in key:
+        if c.status == "A":
+            n_lines = min(c.added, 80) or 1
+            out += [
+                "```code",
+                f"file: {c.path}",
+                f"lines: 1-{n_lines}",
+                "summary: TODO one sentence: what this new file does",
+                "note \"TODO copy a short exact piece of an important line\": TODO what that line does",
+                "```",
+                "",
+            ]
+        else:
+            out += [
+                "```diff",
+                f"file: {c.path}",
+                "summary: TODO one sentence: what this change does and why",
+                "note \"TODO copy a short exact piece of a changed line\": TODO what that line does",
+                "```",
+                "",
+            ]
+    return "\n".join(out).rstrip() + "\n"
+
+
+def print_summary(repo: Repo, rng: Range, changes, key, commits, folder: str | None) -> None:
+    ta = sum(c.added for c in changes)
+    td = sum(c.deleted for c in changes)
+    print(f"Range:   {rng.base_label} {repo.short(rng.base)}  →  {rng.head_label}"
+          f"{'' if rng.worktree else ' ' + repo.short(rng.head)}")
+    print(f"Commits: {len(commits)}   Files: {len(changes)} (+{ta} −{td})")
+    if commits:
+        for c in commits[:8]:
+            print(f"  {c['sha']} {c['subject']}")
+        if len(commits) > 8:
+            print(f"  … {len(commits) - 8} more")
+    print()
+    keyset = {c.path for c in key}
+    print("Changed files (★ = already in the draft as a key change):")
+    w = min(max((len(c.path) for c in changes), default=10), 60)
+    for c in changes:
+        letter = {"added": "A", "removed": "D", "renamed": "R", "modified": "M"}[c.change]
+        star = "★" if c.path in keyset else " "
+        stat = "binary" if c.binary else f"+{c.added} −{c.deleted}"
+        kind = "generated, skip" if c.generated else c.category
+        extra = f"  (from {c.old_path})" if c.old_path else ""
+        extra += "  [uncommitted]" if c.untracked else ""
+        print(f"  {star} {letter}  {c.path:<{w}}  {stat:<12} {kind}{extra}")
+    print()
+
+
+def cmd_init(a) -> None:
+    try:
+        repo = Repo(".")
+        rng = gitdiff.resolve_range(repo, a.base, a.head, a.commit, untracked=not a.no_untracked)
+    except GitError as e:
+        die(str(e))
+    changes = gitdiff.list_changes(repo, rng, exclude_prefix(repo))
+    if not changes:
+        die(f"no changes between {rng.base_label} and {rng.head_label}. Use --base / --commit to pick a range", 1)
+    commits = gitdiff.commits_in_range(repo, rng)
+    if a.slug:
+        slug = slugify(a.slug)
+    elif a.commit:
+        slug = slugify("commit-" + a.commit[:12])
+    else:
+        br = repo.current_branch()
+        slug = slugify(br or "change")
+        if br and slug in ("main", "master", "trunk", "develop"):
+            slug = slugify(f"{br}-{dt.date.today().isoformat()}")
+    folder = os.path.abspath(a.out) if a.out else os.path.join(repo.root, OUT_DIR, slug)
+    os.makedirs(folder, exist_ok=True)
+    if not a.out:
+        repo.exclude_locally(OUT_DIR + "/")
+    md = os.path.join(folder, "explainer.md")
+    key = pick_key_files(changes)
+    meta = rng.to_json()
+    meta.update({"repo": repo.root, "id": f"{slug}-{dt.datetime.now().strftime('%Y%m%d%H%M')}",
+                 "created": dt.datetime.now().isoformat(timespec="seconds"), "tool": f"explainer {__version__}"})
+    exists = os.path.exists(md)
+    if exists and not a.force:
+        old = {}
+        try:
+            with open(os.path.join(folder, "range.json"), encoding="utf-8") as f:
+                old = json.load(f)
+        except OSError:
+            pass
+        meta["id"] = old.get("id", meta["id"])
+        with open(os.path.join(folder, "range.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        print(f"Draft already exists: {rel(md)} (kept it; range updated). Use --force to start over.\n")
+    else:
+        with open(os.path.join(folder, "range.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        with open(md, "w", encoding="utf-8") as f:
+            f.write(draft_text(changes, key, rng, repo))
+        todo = sum(1 for line in open(md, encoding="utf-8") if "TODO" in line)
+        print(f"Created draft: {rel(md)}  ({todo} TODO lines to fill)\n")
+    print_summary(repo, rng, changes, key, commits, folder)
+    real = [c for c in changes if not c.generated]
+    hints = []
+    if any(c.category == "ui" for c in real):
+        hints.append("UI files changed → fill the ```wireframe before / after blocks (templates: references/wireframes.md)")
+    if any(c.category == "schema" for c in real):
+        hints.append("Schema files changed → fill the ```model block with the tables/fields that changed")
+    if any(c.category == "api" for c in real):
+        hints.append("API files changed → if a route/command/contract changed, add an ```api block")
+    if hints:
+        print("Also needed:")
+        for h in hints:
+            print(f"  - {h}")
+        print()
+    print("NEXT:")
+    print(f"  1. Read the changes:   explainer show{'' if not a.out else ' --dir ' + rel(folder)}")
+    print(f"  2. Edit {rel(md)} and replace every TODO (syntax: {BLOCKS_DOC})")
+    print(f"  3. Check and build:    explainer build{'' if not a.out else ' ' + rel(folder)}")
+
+
+# --------------------------------------------------------------------------
+# show
+# --------------------------------------------------------------------------
+
+
+def cmd_show(a) -> None:
+    if a.dir or not (a.base or a.commit or a.head):
+        folder = find_folder(a.dir) if (a.dir or _has_draft()) else None
+    else:
+        folder = None
+    if folder:
+        repo, rng, _ = load_range(folder)
+        if not repo or not rng:
+            die(f"{folder}/range.json is missing; run `explainer init` again")
+    else:
+        try:
+            repo = Repo(".")
+            rng = gitdiff.resolve_range(repo, a.base, a.head, a.commit)
+        except GitError as e:
+            die(str(e))
+    changes = gitdiff.list_changes(repo, rng, exclude_prefix(repo))
+    by = {c.path: c for c in changes}
+    by.update({c.old_path: c for c in changes if c.old_path})
+    if a.files:
+        targets = []
+        for f in a.files:
+            c = by.get(f.lstrip("./") if f.startswith("./") else f)
+            if not c:
+                hits = [x for x in changes if x.path.endswith(f)]
+                if len(hits) == 1:
+                    c = hits[0]
+            if not c:
+                print(f"!! {f} is not in this diff", file=sys.stderr)
+                continue
+            targets.append(c)
+    else:
+        targets = [c for c in changes if not c.generated and not c.binary]
+        skipped = [c for c in changes if c.generated or c.binary]
+        if skipped:
+            print(f"(skipping {len(skipped)} generated/binary files: {', '.join(c.path for c in skipped[:5])}{'…' if len(skipped) > 5 else ''})\n")
+    total = 0
+    budget = a.max_total
+    truncated = []
+    ctx = a.context
+    for c in targets:
+        if budget and total >= budget:
+            truncated.append(c.path)
+            continue
+        hunks = gitdiff.file_hunks(repo, rng, c, context=ctx, function_context=a.function)
+        stat = "binary" if c.binary else f"+{c.added} −{c.deleted}"
+        ren = f", renamed from {c.old_path}" if c.old_path else ""
+        print(f"== {c.path}  ({c.change}{ren}, {stat})  {len(hunks)} hunk{'s' if len(hunks) != 1 else ''}")
+        if c.binary:
+            print("   (binary file)\n")
+            continue
+        shown_file = 0
+        for h in hunks:
+            sec = f" · {h.section}" if h.section else ""
+            print(f"@@ hunk {h.index}: new lines {h.new_start}-{h.new_end}{sec}")
+            for ln in h.lines:
+                if a.max_file and shown_file >= a.max_file:
+                    break
+                o = "" if ln.old is None else str(ln.old)
+                n = "" if ln.new is None else str(ln.new)
+                print(f"{o:>5} {n:>5} {ln.kind}| {ln.text}")
+                shown_file += 1
+                total += 1
+            if a.max_file and shown_file >= a.max_file:
+                print(f"   … more lines not shown. Run: explainer show {c.path} --max-file 0")
+                break
+        print()
+    if truncated:
+        print(f"… {len(truncated)} more files not shown (output limit). Show them one by one, e.g.:")
+        for p in truncated[:10]:
+            print(f"   explainer show {p}")
+        print()
+    print("How to point a note at a line in explainer.md:")
+    print('  note "exact text copied from a + or - line": what it does     (best)')
+    print("  note L42: what it does       (42 = the second number column)")
+    print("  hunks: 1, 3                  (show only those hunks)     lines: 40-80   (only that new-line range)")
+
+
+def _has_draft() -> bool:
+    try:
+        find_folder(None)
+        return True
+    except SystemExit:
+        return False
+
+
+# --------------------------------------------------------------------------
+# build
+# --------------------------------------------------------------------------
+
+
+def build(folder: str, quiet: bool = False) -> tuple[bool, list, str]:
+    md_path = os.path.join(folder, "explainer.md")
+    with open(md_path, encoding="utf-8") as f:
+        text = f.read()
+    doc = parse.parse(text)
+    repo, rng, meta = load_range(folder)
+    changes = []
+    commits = []
+    if repo and rng:
+        try:
+            changes = gitdiff.list_changes(repo, rng, exclude_prefix(repo))
+            commits = gitdiff.commits_in_range(repo, rng)
+        except GitError as e:
+            die(f"git failed: {e}")
+    meta["commits"] = commits
+    page, problems = render.render_page(doc, repo, rng, changes, meta, "explainer.md")
+    errors = [p for p in problems if p.level == "error"]
+    out = os.path.join(folder, "index.html")
+    if not errors:
+        tmp = out + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(page)
+        os.replace(tmp, out)
+    return not errors, problems, out
+
+
+def format_problems(problems, md_rel: str) -> str:
+    lines = []
+    for p in sorted(problems, key=lambda p: (p.level != "error", p.line)):
+        lines.append(f"{md_rel}:{p.line}: {p.level}: {p.msg}")
+    return "\n".join(lines)
+
+
+def cmd_build(a) -> None:
+    folder = find_folder(a.path)
+    md_rel = rel(os.path.join(folder, "explainer.md"))
+    ok, problems, out = build(folder)
+    errors = [p for p in problems if p.level == "error"]
+    warns = [p for p in problems if p.level == "warning"]
+    if problems:
+        print(format_problems(problems, md_rel))
+        print()
+    if not ok:
+        print(f"FAILED: {len(errors)} error(s), {len(warns)} warning(s). index.html was NOT written.")
+        print(f"NEXT: fix each error above in {md_rel} (the number after the colon is the line), then run `explainer build` again.")
+        sys.exit(1)
+    if a.strict and warns:
+        print(f"FAILED (--strict): {len(warns)} warning(s).")
+        sys.exit(1)
+    url = "file://" + os.path.abspath(out)
+    print(f"OK: wrote {rel(out)}" + (f"  ({len(warns)} warning(s): fix them if they apply, then rebuild)" if warns else ""))
+    print(f"Open: {url}")
+    if a.open:
+        webbrowser.open(url)
+    print(f"NEXT: give the user this path: {os.path.abspath(out)} — do not paste the explainer into chat.")
+
+
+# --------------------------------------------------------------------------
+# serve / feedback
+# --------------------------------------------------------------------------
+
+
+def cmd_serve(a) -> None:
+    from explainerlib import server
+
+    folder = find_folder(a.path)
+    md_rel = rel(os.path.join(folder, "explainer.md"))
+
+    def rebuild() -> str | None:
+        ok, problems, _ = build(folder)
+        if not ok:
+            return "Build failed:\n\n" + format_problems(problems, md_rel)
+        return None
+
+    err = rebuild()
+    if err:
+        print(err)
+        sys.exit(1)
+
+    def ready(url: str) -> None:
+        print(f"Serving {rel(folder)} at {url}  (Ctrl+C to stop)")
+        print(f"Comments made on this page are saved to {rel(os.path.join(folder, 'feedback.json'))}")
+        print("The page rebuilds itself when explainer.md changes (just reload).")
+        sys.stdout.flush()
+        if a.open:
+            webbrowser.open(url)
+
+    server.serve(folder, rebuild, a.port, ready)
+
+
+def cmd_feedback(a) -> None:
+    folder = find_folder(a.path)
+    fb = os.path.join(folder, "feedback.json")
+    if not os.path.exists(fb):
+        print("No feedback.json yet.")
+        print("Either ask the user to press “Copy for the agent” in the page and paste it here,")
+        print("or run `explainer serve` so comments are saved to disk automatically.")
+        return
+    with open(fb, encoding="utf-8") as f:
+        data = json.load(f)
+    items = data.get("items", [])
+    if not items:
+        print("feedback.json has no comments.")
+        return
+    print(f"{len(items)} comment(s) on “{data.get('title', '')}”:\n")
+    for i, it in enumerate(items, 1):
+        if it.get("line"):
+            where = f"{it.get('file')} {it.get('side')} line {it.get('line')}"
+        else:
+            where = it.get("label") or it.get("blockId") or "page"
+        if it.get("srcLine"):
+            where += f"  (explainer.md:{it['srcLine']})"
+        print(f"{i}. [{where}]")
+        if it.get("code"):
+            print(f"   code: {it['code'].strip()}")
+        for t in str(it.get("text", "")).splitlines():
+            print(f"   > {t}")
+        print()
+    print("NEXT: decide for each comment whether it asks for a code change or an explainer change, do it, then `explainer build`.")
+
+
+# --------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="explainer", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=f"explainer {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="start a draft for the current change")
+    s.add_argument("--base", help="compare against this ref (default: where the branch forked from main/master)")
+    s.add_argument("--head", help="end of the range: a ref, or WORKTREE for uncommitted work (default: auto)")
+    s.add_argument("--commit", help="explain a single commit")
+    s.add_argument("--no-untracked", action="store_true", help="ignore new files that are not added to git yet")
+    s.add_argument("--slug", help="folder name under .explainer/")
+    s.add_argument("--out", help="write the draft to this folder instead")
+    s.add_argument("--force", action="store_true", help="overwrite an existing draft")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("show", help="print the diff with hunk and line numbers")
+    s.add_argument("files", nargs="*", help="only these files")
+    s.add_argument("--dir", help="draft folder (default: newest under .explainer/)")
+    s.add_argument("--base")
+    s.add_argument("--head")
+    s.add_argument("--commit")
+    s.add_argument("--context", type=int, default=3, help="context lines (default 3)")
+    s.add_argument("--function", action="store_true", help="show whole functions around changes")
+    s.add_argument("--max-file", type=int, default=400, help="max lines per file (0 = no limit)")
+    s.add_argument("--max-total", type=int, default=2500, help="max lines overall (0 = no limit)")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("build", help="check explainer.md and write index.html")
+    s.add_argument("path", nargs="?", help="draft folder or explainer.md (default: newest)")
+    s.add_argument("--open", action="store_true", help="open the page in a browser")
+    s.add_argument("--strict", action="store_true", help="treat warnings as errors")
+    s.set_defaults(fn=cmd_build)
+
+    s = sub.add_parser("serve", help="serve on localhost and save comments to feedback.json")
+    s.add_argument("path", nargs="?")
+    s.add_argument("--port", type=int, default=0)
+    s.add_argument("--open", action="store_true")
+    s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("feedback", help="print saved reviewer comments")
+    s.add_argument("path", nargs="?")
+    s.set_defaults(fn=cmd_feedback)
+
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
