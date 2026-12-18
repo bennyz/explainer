@@ -137,6 +137,29 @@ class DocParsing(unittest.TestCase):
         self.assertTrue(any("did you mean ```wireframe" in p.msg for p in doc.problems))
 
 
+class DiagramLayout(unittest.TestCase):
+    """How diagrams are laid out, and what the build warns about."""
+
+    def render(self, diagram: str) -> tuple[str, str, list]:
+        """The source, the diagram's <figure> and the diagram warnings."""
+        src = f"# T\n\nBrief.\n\n```mermaid\n{diagram}```\n"
+        doc = parse.parse(src)
+        html, problems = render.render_page(doc, None, None, [], {"id": "t"})
+        fig = html[html.index('<figure class="ex-diagram'):]
+        return src, fig[:fig.index("</figure>")], [p for p in problems if "diagram:" in p.msg]
+
+    def lanes(self, html: str) -> list[list[str]]:
+        return [re.findall(r'data-node="([^"]+)"', lane) for lane in re.split(r'class="ex-dg-lane(?: labelled)?"', html)[1:]]
+
+    def test_subgraphs_keep_the_order_written(self):
+        _, html, _ = self.render("flowchart LR\n  subgraph API\n    api[API]\n  end\n  subgraph Workers\n"
+                                 "    cron[Cron]\n    job[Job]\n  end\n  subgraph Storage\n    db[(Postgres)]\n  end\n"
+                                 "  web[Web] --> api\n  api --> job\n  cron --> job\n  job --> db\n")
+        self.assertEqual(re.findall(r'class="ex-dg-lane-label">([^<]+)', html), ["API", "Workers", "Storage"])
+        # the node outside every subgraph keeps its place by rank: first
+        self.assertEqual(self.lanes(html), [["web"], ["api"], ["cron", "job"], ["db"]])
+
+
 class DocsExamples(unittest.TestCase):
     """Every example in the reference docs must parse without errors."""
 

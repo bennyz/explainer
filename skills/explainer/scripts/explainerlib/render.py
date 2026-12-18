@@ -853,17 +853,19 @@ def _ranks(nodes: dict, edges: list[dict]) -> dict[str, int]:
     return rank
 
 
-def r_diagram(ctx: Ctx, b: dict, top: bool) -> str:
-    ctx.counts["diagram"] += 1
-    nodes: dict = b.get("nodes", {})
-    edges: list = b.get("edges", [])
-    lanes: list = b.get("lanes", [])
+def _drawn_lanes(nodes: dict, edges: list[dict], lanes: list[dict]) -> list[dict]:
+    """The lanes a diagram is drawn as, in order, each with its nodes in the order they are stacked.
+
+    Subgraphs keep the order they were written in, and stack their nodes in flow order. Nodes
+    outside every subgraph get one lane per rank, placed among the subgraphs by rank.
+    """
     rank = _ranks(nodes, edges)
-    # Unlaned nodes are laid out in rank layers; subgraph lanes are kept whole.
     items = []
+    at = 0  # never decreases over the subgraphs, so they sort in the order written
     for li, lane in enumerate(lanes):
         if lane.get("label"):
-            items.append((min(rank[n] for n in lane["nodes"]), li, lane))
+            at = max(at, min(rank[n] for n in lane["nodes"]))
+            items.append((at, li, {**lane, "nodes": sorted(lane["nodes"], key=lambda n: rank[n])}))
         else:
             by_rank: dict[int, list[str]] = {}
             for n in lane["nodes"]:
@@ -871,11 +873,18 @@ def r_diagram(ctx: Ctx, b: dict, top: bool) -> str:
             for r, ns in by_rank.items():
                 items.append((r, li, {"label": "", "nodes": ns}))
     items.sort(key=lambda t: (t[0], t[1]))
+    return [lane for _, _, lane in items]
+
+
+def r_diagram(ctx: Ctx, b: dict, top: bool) -> str:
+    ctx.counts["diagram"] += 1
+    nodes: dict = b.get("nodes", {})
+    edges: list = b.get("edges", [])
+    drawn = _drawn_lanes(nodes, edges, b.get("lanes", []))
     lane_html = []
-    for _, _, lane in items:
-        ns = sorted(lane["nodes"], key=lambda n: rank[n]) if lane.get("label") else lane["nodes"]
+    for lane in drawn:
         node_html = []
-        for nid in ns:
+        for nid in lane["nodes"]:
             n = nodes[nid]
             ch = n.get("change")
             detail = f'<small>{esc(n["detail"])}</small>' if n.get("detail") else ""

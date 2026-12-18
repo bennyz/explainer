@@ -259,6 +259,14 @@ for a second line. Edges touching an added/removed node are coloured
 automatically. Use 2D layouts (subgraphs) rather than one long chain.
 ` ```diagram ` is the same block. A line the tool can't read fails the build.
 
+How it is laid out:
+
+- Subgraphs are drawn in the order you write them: left to right in `LR`,
+  top to bottom in `TB`. Nodes outside any subgraph get a column (a row in
+  `TB`) per step of the flow.
+- A subgraph stacks its nodes in flow order: a node comes after the nodes that
+  point to it, so a node nothing points to goes first.
+
 ---
 
 ## wireframe
