@@ -266,6 +266,10 @@ How it is laid out:
   `TB`) per step of the flow.
 - A subgraph stacks its nodes in flow order: a node comes after the nodes that
   point to it, so a node nothing points to goes first.
+- Inside a subgraph, connect neighbours. An edge that skips over other boxes
+  of its subgraph, or crosses a whole subgraph to reach another, has to detour
+  around them, and the build warns about it. Move one end into another
+  subgraph (or one of its own) next to what it connects to.
 
 ---
 

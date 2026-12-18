@@ -140,6 +140,27 @@ class DocParsing(unittest.TestCase):
 class DiagramLayout(unittest.TestCase):
     """How diagrams are laid out, and what the build warns about."""
 
+    # `byuse` has no inbound edge, so it is stacked first in "Control plane", above the
+    # nodes its edges skip over.
+    DETOURS = """flowchart LR
+  subgraph Node
+    info[GetNodeInfo]
+  end
+  subgraph Control plane
+    monitor[Resource monitor]
+    row[(vms.memory)]
+    charge[vm_memory_charge]
+    byuse[vm_charged_by_use]
+    sched[push_candidate_hosts]
+  end
+  info --> monitor
+  monitor --> row
+  row --> charge
+  byuse --> charge
+  charge --> sched
+  byuse -->|vCPUs not counted| sched
+"""
+
     def render(self, diagram: str) -> tuple[str, str, list]:
         """The source, the diagram's <figure> and the diagram warnings."""
         src = f"# T\n\nBrief.\n\n```mermaid\n{diagram}```\n"
@@ -158,6 +179,46 @@ class DiagramLayout(unittest.TestCase):
         self.assertEqual(re.findall(r'class="ex-dg-lane-label">([^<]+)', html), ["API", "Workers", "Storage"])
         # the node outside every subgraph keeps its place by rank: first
         self.assertEqual(self.lanes(html), [["web"], ["api"], ["cron", "job"], ["db"]])
+
+    def test_warns_about_edges_that_skip_boxes_in_their_lane(self):
+        src, html, problems = self.render(self.DETOURS)
+        self.assertEqual(self.lanes(html)[1], ["byuse", "monitor", "row", "charge", "sched"])
+        lines = src.splitlines()
+        self.assertEqual([(p.level, p.line) for p in problems],
+                         [("warning", lines.index("  byuse --> charge") + 1),
+                          ("warning", lines.index("  byuse -->|vCPUs not counted| sched") + 1)])
+        self.assertIn('`byuse` → `charge` skips over `monitor`, `row` in subgraph "Control plane"', problems[0].msg)
+        self.assertIn("another subgraph", problems[0].msg)
+        self.assertIn("`monitor`, `row`, `charge`", problems[1].msg)
+
+    def test_warns_about_edges_that_cross_a_lane(self):
+        src, _, problems = self.render("flowchart LR\n  a[A] --> b[B] --> c[C]\n  a --> c\n")
+        self.assertEqual([(p.level, p.line) for p in problems], [("warning", src.splitlines().index("  a --> c") + 1)])
+        self.assertIn("`a` → `c` crosses over the lane with `b`", problems[0].msg)
+
+    def test_no_warnings_when_edges_connect_neighbours(self):
+        _, html, problems = self.render("""flowchart LR
+  subgraph Node
+    info[GetNodeInfo]
+  end
+  subgraph Control plane
+    monitor[Resource monitor]
+    row[(vms.memory)]
+    charge[vm_memory_charge]
+    sched[push_candidate_hosts]
+  end
+  subgraph Policy
+    byuse[vm_charged_by_use]
+  end
+  info --> monitor
+  monitor --> row
+  row --> charge
+  byuse --> charge
+  charge --> sched
+  byuse -->|vCPUs not counted| sched
+""")
+        self.assertEqual(self.lanes(html), [["info"], ["monitor", "row", "charge", "sched"], ["byuse"]])
+        self.assertEqual(problems, [])
 
 
 class DocsExamples(unittest.TestCase):

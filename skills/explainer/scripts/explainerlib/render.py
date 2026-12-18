@@ -876,11 +876,38 @@ def _drawn_lanes(nodes: dict, edges: list[dict], lanes: list[dict]) -> list[dict
     return [lane for _, _, lane in items]
 
 
+def _lane_name(lane: dict) -> str:
+    if lane["label"]:
+        return f'subgraph "{lane["label"]}"'
+    return "the lane with " + ", ".join(f"`{n}`" for n in lane["nodes"])
+
+
+def _lint_edges(ctx: Ctx, edges: list[dict], drawn: list[dict]) -> None:
+    """Warn about edges whose line has to leave the straight path to get around other boxes."""
+    where = {nid: (li, k) for li, lane in enumerate(drawn) for k, nid in enumerate(lane["nodes"])}
+    for e in edges:
+        a, b = e["from"], e["to"]
+        (la, ka), (lb, kb) = where[a], where[b]
+        if la == lb:
+            skipped = drawn[la]["nodes"][min(ka, kb) + 1:max(ka, kb)]
+            if skipped:
+                names = ", ".join(f"`{n}`" for n in skipped)
+                ctx.warn(e["_line"], f"diagram: `{a}` → `{b}` skips over {names} in {_lane_name(drawn[la])}, so its "
+                         f"line has to detour around them; put `{a}` or `{b}` in another subgraph, or connect "
+                         f"neighbours only")
+        elif abs(la - lb) > 1:
+            crossed = "; ".join(_lane_name(lane) for lane in drawn[min(la, lb) + 1:max(la, lb)])
+            ctx.warn(e["_line"], f"diagram: `{a}` → `{b}` crosses over {crossed}, so its line has to find a gap "
+                     f"between those boxes; put `{a}` or `{b}` in a subgraph next to the other's, or connect "
+                     f"neighbours only")
+
+
 def r_diagram(ctx: Ctx, b: dict, top: bool) -> str:
     ctx.counts["diagram"] += 1
     nodes: dict = b.get("nodes", {})
     edges: list = b.get("edges", [])
     drawn = _drawn_lanes(nodes, edges, b.get("lanes", []))
+    _lint_edges(ctx, edges, drawn)
     lane_html = []
     for lane in drawn:
         node_html = []
