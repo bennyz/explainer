@@ -631,6 +631,32 @@ def _scan_node(s: str, pos: int):
     return nid, label, shape, cls, p
 
 
+def _statements(line: str) -> list[str]:
+    """Split a diagram line on `;`, except inside [..] (..) {..} |..| and "..", where it is label text.
+
+    Depth never goes below 0: a `>label]` node closes a bracket it never opened.
+    """
+    parts, start, depth, quote, pipe = [], 0, 0, False, False
+    for k, c in enumerate(line):
+        if quote:
+            quote = c != '"'
+        elif c == '"':
+            quote = True
+        elif pipe:
+            pipe = c != "|"
+        elif c in "[({":
+            depth += 1
+        elif c in "])}":
+            depth = max(depth - 1, 0)
+        elif c == "|" and depth == 0:
+            pipe = True
+        elif c == ";" and depth == 0:
+            parts.append(line[start:k])
+            start = k + 1
+    parts.append(line[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
 def parse_diagram(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
     direction = "TB"
     lanes: list[dict] = []
@@ -676,9 +702,7 @@ def parse_diagram(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
         line = re.sub(r"%%.*$", "", raw).strip()
         if not line:
             continue
-        for part in line.split(";"):
-            if part.strip():
-                statements.append((ln_no, part.strip()))
+        statements.extend((ln_no, part) for part in _statements(line))
 
     for ln_no, s in statements:
         low = s.lower()
@@ -728,7 +752,7 @@ def parse_diagram(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
         pos = 0
         r = _scan_node(s, pos)
         if not r:
-            doc.warn(ln_no, f"diagram: could not read {s!r}; expected e.g. `api[API server] --> db[(Postgres)]`")
+            doc.error(ln_no, f"diagram: could not read {s!r}; expected e.g. `api[API server] --> db[(Postgres)]`")
             continue
         nid, label, shape, cls, pos = r
         touch(nid, label, shape, cls, ln_no)
@@ -765,7 +789,7 @@ def parse_diagram(doc: Doc, body: list[str], info: str, base_line: int) -> dict:
             edges.append(e)
             prev = nid
         if not ok:
-            doc.warn(ln_no, f"diagram: could not read the rest of {s!r}")
+            doc.error(ln_no, f"diagram: could not read {s[pos:]!r} in {s!r}; write nodes like `db[(Postgres)]` and edges like `-->|label|`")
 
     # Edges touching an added/removed node inherit that change unless set.
     for e in edges:

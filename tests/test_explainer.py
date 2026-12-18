@@ -116,6 +116,22 @@ class DocParsing(unittest.TestCase):
         self.assertEqual(d["edges"][0]["change"], "added")
         self.assertFalse([p for p in doc.problems if p.level == "error"])
 
+    def test_mermaid_semicolon_inside_labels(self):
+        doc = parse.parse('# T\n\n```mermaid\nflowchart LR\n  a["x; y"] --> b; b -->|p; q| c[(r; s)]\n'
+                          "  c -->|memory charge;<br>no vCPUs| d\n```\n")
+        d = doc.blocks[0]
+        self.assertEqual([(e["from"], e["to"], e["label"]) for e in d["edges"]],
+                         [("a", "b", ""), ("b", "c", "p; q"), ("c", "d", "memory charge;<br>no vCPUs")])
+        self.assertEqual((d["nodes"]["a"]["label"], d["nodes"]["c"]["label"]), ("x; y", "r; s"))
+        self.assertEqual([p for p in doc.problems if "diagram" in p.msg], [])
+
+    def test_mermaid_unreadable_statement_is_an_error(self):
+        for stmt in ("a --> b ?? c", "a[unclosed --> b"):
+            doc = parse.parse(f"# T\n\n```mermaid\nflowchart LR\n  {stmt}\n```\n")
+            errs = [p.msg for p in doc.problems if p.level == "error" and p.line == 5]
+            self.assertEqual(len(errs), 1, stmt)
+            self.assertIn("could not read", errs[0])
+
     def test_typo_hint(self):
         doc = parse.parse("# T\n\n```wirefame\n<div></div>\n```\n")
         self.assertTrue(any("did you mean ```wireframe" in p.msg for p in doc.problems))

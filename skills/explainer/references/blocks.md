@@ -257,7 +257,7 @@ columns/rows), shapes `[box]` `(round)` `([pill])` `[(database)]`
 `-- text -->`, `A --> B --> C` chains, `class a,b added`, and `<br>` in a label
 for a second line. Edges touching an added/removed node are coloured
 automatically. Use 2D layouts (subgraphs) rather than one long chain.
-` ```diagram ` is the same block.
+` ```diagram ` is the same block. A line the tool can't read fails the build.
 
 ---
 
