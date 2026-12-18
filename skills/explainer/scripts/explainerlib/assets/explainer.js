@@ -142,12 +142,6 @@
     try { edges = JSON.parse(fig.dataset.edges || "[]"); } catch { edges = []; }
     const lr = fig.classList.contains("dir-LR");
     const base = canvas.getBoundingClientRect();
-    const box = (id) => {
-      const el = canvas.querySelector(`[data-node="${CSS.escape(id)}"]`);
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      return { x: r.left - base.left, y: r.top - base.top, w: r.width, h: r.height, cx: r.left - base.left + r.width / 2, cy: r.top - base.top + r.height / 2 };
-    };
     svg.setAttribute("viewBox", `0 0 ${base.width} ${base.height}`);
     svg.innerHTML = "";
     const defs = document.createElementNS(SVGNS, "defs");
@@ -163,75 +157,152 @@
       m.appendChild(p); defs.appendChild(m);
     });
     svg.appendChild(defs);
-    // node boxes + placed labels, for keeping edge labels readable
-    const nodeBoxes = $$("[data-node]", canvas).map((el) => {
+    // Lines are routed in lane coordinates: u runs across the lanes (x in LR, y in TB), v along a lane.
+    const rect = (el) => {
       const r = el.getBoundingClientRect();
-      return { x: r.left - base.left - 2, y: r.top - base.top - 10, w: r.width + 4, h: r.height + 12 };
-    });
-    const placed = [];
-    const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-    const bez = (t, p1, c1, c2, p2) => {
-      const mt = 1 - t;
-      return {
-        x: mt ** 3 * p1.x + 3 * mt * mt * t * c1.x + 3 * mt * t * t * c2.x + t ** 3 * p2.x,
-        y: mt ** 3 * p1.y + 3 * mt * mt * t * c1.y + 3 * mt * t * t * c2.y + t ** 3 * p2.y,
-      };
+      const x = r.left - base.left, y = r.top - base.top;
+      return lr ? { u0: x, u1: x + r.width, v0: y, v1: y + r.height } : { u0: y, u1: y + r.height, v0: x, v1: x + r.width };
     };
-    const labels = [];
+    const at = (u, v) => (lr ? `${u},${v}` : `${v},${u}`);
+    const mid = (lo, hi) => (lo + hi) / 2;
+    const where = new Map(); // node id -> { lane, k (place in the lane), box }
+    const lanes = $$(".ex-dg-lane", canvas).map((el, li) => {
+      const label = $(".ex-dg-lane-label", el);
+      const nodes = $$("[data-node]", el).map((n, k) => {
+        const box = rect(n);
+        where.set(n.dataset.node, { lane: li, k, box });
+        return box;
+      });
+      return { ...rect(el), label: label && rect(label), nodes };
+    });
     // spread multiple edges leaving the same side of a node
     const used = new Map();
     const slot = (id, side) => { const k = id + side; const n = used.get(k) || 0; used.set(k, n + 1); return n; };
-    edges.forEach((e) => {
-      const a = box(e.from), b = box(e.to);
-      if (!a || !b) return;
-      const dx = b.cx - a.cx, dy = b.cy - a.cy;
-      let vertical;
-      if (lr) vertical = Math.abs(dx) < Math.max(a.w, b.w) / 2;
-      else vertical = Math.abs(dy) > Math.min(a.h, b.h) / 2 + 4;
-      let p1, p2, c1, c2;
-      if (vertical) {
-        const down = dy > 0;
-        const s1 = slot(e.from, down ? "b" : "t"), s2 = slot(e.to, down ? "t" : "b");
-        p1 = { x: a.cx + s1 * 10 - (s1 ? 5 : 0), y: down ? a.y + a.h : a.y };
-        p2 = { x: b.cx + s2 * 10 - (s2 ? 5 : 0), y: down ? b.y : b.y + b.h };
-        const k = Math.max(24, Math.abs(p2.y - p1.y) * 0.45) * (down ? 1 : -1);
-        c1 = { x: p1.x, y: p1.y + k }; c2 = { x: p2.x, y: p2.y - k };
-      } else {
-        const right = dx > 0;
-        const s1 = slot(e.from, right ? "r" : "l"), s2 = slot(e.to, right ? "l" : "r");
-        p1 = { x: right ? a.x + a.w : a.x, y: a.cy + s1 * 8 - (s1 ? 4 : 0) };
-        p2 = { x: right ? b.x : b.x + b.w, y: b.cy + s2 * 8 - (s2 ? 4 : 0) };
-        const k = Math.max(24, Math.abs(p2.x - p1.x) * 0.45) * (right ? 1 : -1);
-        c1 = { x: p1.x + k, y: p1.y }; c2 = { x: p2.x - k, y: p2.y };
+    const spread = (s, step) => s * step - (s ? step / 2 : 0);
+    // The v nearest to ideal where a line can cross a lane clear of its boxes and its label:
+    // a gap between two boxes, or past the first or the last one.
+    const gapAt = (lane, ideal) => {
+      const blocks = (lane.label ? [lane.label] : []).concat(lane.nodes).map((r) => [r.v0 - 10, r.v1 + 10]).sort((p, q) => p[0] - q[0]);
+      let best = Infinity, lo = -Infinity;
+      blocks.concat([[Infinity, Infinity]]).forEach(([b0, b1]) => {
+        const v = Math.min(Math.max(ideal, lo), b0);
+        if (b0 > lo && Math.abs(v - ideal) < Math.abs(best - ideal)) best = v;
+        lo = Math.max(lo, b1);
+      });
+      return best;
+    };
+    // An edge between lanes runs straight through each lane in between, at a gap, and curves across
+    // the space between lanes. Between neighbouring lanes that is one curve.
+    const across = (e, a, b) => {
+      const dir = b.lane > a.lane ? 1 : -1;
+      const s1 = slot(e.from, dir > 0 ? "u+" : "u-"), s2 = slot(e.to, dir > 0 ? "u-" : "u+");
+      const p1 = { u: dir > 0 ? a.box.u1 : a.box.u0, v: mid(a.box.v0, a.box.v1) + spread(s1, 8) };
+      const p2 = { u: dir > 0 ? b.box.u0 : b.box.u1, v: mid(b.box.v0, b.box.v1) + spread(s2, 8) };
+      const pts = [p1];
+      for (let li = a.lane + dir; li !== b.lane; li += dir) {
+        const lane = lanes[li];
+        const v = gapAt(lane, p1.v + (p2.v - p1.v) * (mid(lane.u0, lane.u1) - p1.u) / (p2.u - p1.u));
+        pts.push({ u: dir > 0 ? lane.u0 : lane.u1, v }, { u: dir > 0 ? lane.u1 : lane.u0, v });
       }
+      pts.push(p2);
+      return pts.slice(1).reduce((d, q, i) => {
+        const p = pts[i];
+        if (i % 2) return d + ` L${at(q.u, q.v)}`;
+        const k = Math.max(24, Math.abs(q.u - p.u) * 0.45) * dir;
+        return d + ` C${at(p.u + k, p.v)} ${at(q.u - k, q.v)} ${at(q.u, q.v)}`;
+      }, `M${at(p1.u, p1.v)}`);
+    };
+    // An edge within a lane that skips boxes goes out past the lane's far side, along it and back.
+    // Each such detour gets a track, shorter ones nearer the lane, so nested detours don't cross.
+    const track = new Map();
+    edges.map((e) => ({ e, a: where.get(e.from), b: where.get(e.to) }))
+      .filter(({ a, b }) => a && b && a.lane === b.lane && Math.abs(a.k - b.k) > 1)
+      .sort((p, q) => Math.abs(p.a.k - p.b.k) - Math.abs(q.a.k - q.b.k))
+      .forEach(({ e, a, b }) => {
+        const lo = Math.min(a.k, b.k), hi = Math.max(a.k, b.k);
+        const taken = new Set([...track.values()].filter((t) => t.lane === a.lane && t.lo <= hi && lo <= t.hi).map((t) => t.n));
+        let n = 0;
+        while (taken.has(n)) n++;
+        track.set(e, { lane: a.lane, lo, hi, n });
+      });
+    const within = (e, a, b) => {
+      const fwd = b.k > a.k;
+      const sign = fwd ? 1 : -1;
+      if (!track.has(e)) {
+        const s1 = slot(e.from, fwd ? "v+" : "v-"), s2 = slot(e.to, fwd ? "v-" : "v+");
+        const p1 = { u: mid(a.box.u0, a.box.u1) + spread(s1, 10), v: fwd ? a.box.v1 : a.box.v0 };
+        const p2 = { u: mid(b.box.u0, b.box.u1) + spread(s2, 10), v: fwd ? b.box.v0 : b.box.v1 };
+        const k = Math.max(24, Math.abs(p2.v - p1.v) * 0.45) * sign;
+        return `M${at(p1.u, p1.v)} C${at(p1.u, p1.v + k)} ${at(p2.u, p2.v - k)} ${at(p2.u, p2.v)}`;
+      }
+      const { n } = track.get(e);
+      const u = lanes[a.lane].u1 + 12 + 8 * n;
+      // Off centre, clear of the edges that leave the same side; outer tracks further out, so they
+      // stay outside the inner ones.
+      const v1 = mid(a.box.v0, a.box.v1) - sign * (8 + 4 * n), v2 = mid(b.box.v0, b.box.v1) + sign * (8 + 4 * n);
+      const r = 10 * sign;
+      return `M${at(a.box.u1, v1)} L${at(u - 10, v1)} Q${at(u, v1)} ${at(u, v1 + r)} L${at(u, v2 - r)}` +
+        ` Q${at(u, v2)} ${at(u - 10, v2)} L${at(b.box.u1, v2)}`;
+    };
+    const labels = [];
+    edges.forEach((e) => {
+      const a = where.get(e.from), b = where.get(e.to);
+      if (!a || !b) return;
       const path = document.createElementNS(SVGNS, "path");
-      path.setAttribute("d", `M${p1.x},${p1.y} C${c1.x},${c1.y} ${c2.x},${c2.y} ${p2.x},${p2.y}`);
+      path.setAttribute("d", a.lane === b.lane ? within(e, a, b) : across(e, a, b));
       const cls = [e.change ? "ch-" + e.change : "", e.dashed ? "dashed" : "", e.thick ? "thick" : ""].filter(Boolean).join(" ");
       if (cls) path.setAttribute("class", cls);
       const mk = `url(#${uid}-ah-${e.change || "x"})`;
       if (e.arrow !== false) path.setAttribute("marker-end", mk);
       if (e.both) path.setAttribute("marker-start", mk);
       svg.appendChild(path);
-      if (e.label) labels.push({ e, p1, c1, c2, p2 });
+      if (e.label) labels.push({ e, path });
     });
-    // labels last, so they sit on top of every edge
-    labels.forEach(({ e, p1, c1, c2, p2 }) => {
+    // Labels last, so they sit on top of every edge. Each takes the first spot along its line that
+    // covers no box (node or lane label) and no other label. Failing that, it may cover a label;
+    // covering a box or leaving the figure is the last resort.
+    const boxes = $$("[data-node], .ex-dg-lane-label", canvas).map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left - base.left - 2, y: r.top - base.top - 10, w: r.width + 4, h: r.height + 12 };
+    });
+    const view = { x: -12, y: -12, w: base.width + 24, h: base.height + 24 };
+    const placed = [];
+    const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const inView = (r) => r.x >= view.x && r.y >= view.y && r.x + r.w <= view.x + view.w && r.y + r.h <= view.y + view.h;
+    const spots = [0.5, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78, 0.15, 0.85, 0.1, 0.9, 0.35, 0.65, 0.45, 0.55, 0.26, 0.74, 0.05, 0.95];
+    const anchors = [["middle", 0], ["start", 6], ["end", -6]];
+    labels.forEach(({ e, path }) => {
       const tx = document.createElementNS(SVGNS, "text");
-      tx.setAttribute("text-anchor", "middle");
       if (e.change) tx.setAttribute("class", "ch-" + e.change);
-      tx.textContent = e.label;
+      const lines = e.label.split(/<br\s*\/?>/i);
+      lines.forEach((line, i) => {
+        const ts = document.createElementNS(SVGNS, "tspan");
+        ts.textContent = line.trim();
+        ts.setAttribute("dy", i ? "1.2em" : -0.6 * (lines.length - 1) + "em");
+        tx.appendChild(ts);
+      });
+      const moveTo = (x, y) => {
+        tx.setAttribute("x", x); tx.setAttribute("y", y);
+        tx.childNodes.forEach((ts) => ts.setAttribute("x", x));
+      };
       svg.appendChild(tx);
+      const len = path.getTotalLength();
       let best = null;
-      for (const t of [0.5, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78]) {
-        const pt = bez(t, p1, c1, c2, p2);
-        tx.setAttribute("x", pt.x); tx.setAttribute("y", pt.y + 4);
-        const bb = tx.getBBox();
-        const rect = { x: bb.x - 3, y: bb.y - 2, w: bb.width + 6, h: bb.height + 4 };
-        if (!best) best = { pt, rect };
-        if (!placed.some((r) => hit(r, rect)) && !nodeBoxes.some((r) => hit(r, rect))) { best = { pt, rect }; break; }
+      search: for (const t of spots) {
+        const pt = path.getPointAtLength(len * t);
+        for (const [anchor, dx] of anchors) {
+          tx.setAttribute("text-anchor", anchor);
+          moveTo(pt.x + dx, pt.y + 4);
+          const bb = tx.getBBox();
+          const r = { x: bb.x - 3, y: bb.y - 2, w: bb.width + 6, h: bb.height + 4 };
+          const cost = (boxes.some((o) => hit(o, r)) || !inView(r) ? 2 : 0) + (placed.some((o) => hit(o, r)) ? 1 : 0);
+          if (!best || cost < best.cost) best = { cost, anchor, x: pt.x + dx, y: pt.y + 4, r };
+          if (!cost) break search;
+        }
       }
-      tx.setAttribute("x", best.pt.x); tx.setAttribute("y", best.pt.y + 4);
-      placed.push(best.rect);
+      tx.setAttribute("text-anchor", best.anchor);
+      moveTo(best.x, best.y);
+      placed.push(best.r);
     });
     fig.classList.add("drawn");
   }
